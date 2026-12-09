@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package autoquest.control;
+
+message ArmCommand {
+  uint64 seq_id = 1;
+  uint64 timestamp_ms = 2;
+  float x = 3;
+  float y = 4;
+  float z = 5;
+  float roll = 6;
+  float pitch = 7;
+  float yaw = 8;
+  float gripper = 9;
+  bool is_valid = 10;
+}

@@ -1,72 +1,149 @@
-# AutoQuest: On-Device Deep Learning for Real-Time Robotic Perception
+# AutoQuest v2: Vision-Language-Action Sim-to-Real Manipulation Pipeline
 
-**AutoQuest** is a machine learning-centric project that demonstrates an end-to-end pipeline for training and deploying a high-performance object detection model on edge hardware (Meta Quest 3S). The core of this project is a custom-trained YOLOv10 model that performs real-time inference on the device's live camera feed, enabling advanced robotic perception and servoing tasks.
+**AutoQuest v2** implements the Python machine learning, simulation rollout filtering, ONNX export, and deterministic 30 FPS Protobuf/UDP streaming stack for our Vision-Language-Action (VLA) robot arm manipulation pipeline.
 
-This repository showcases a complete workflow, from synthetic data generation and model optimization to on-device deployment and real-time communication, highlighting modern techniques in applied deep learning.
+![AutoQuest Unity Perception Simulation](docs/images/unity_perception_preview.jpg)
+*Unity 3D Perception tabletop environment generating domain-randomized RGB observations, object detections, and ground-truth 6-DoF pose logs.*
 
-## Core ML Architecture
+> **Scope note:** Unity 3D scene simulation, Meta Quest passthrough capture, and ESP32 motor firmware are maintained separately. Everything in this repository runs end-to-end on a standard CPU (using synthetic Unity Perception logs, a lightweight VLA fallback policy, ONNX Runtime, and a built-in UDP loopback receiver) as well as on a single Colab T4 GPU with `lerobot/smolvla_base` + PEFT LoRA.
 
-The system is designed as a robust machine learning pipeline, optimized for performance and accuracy on a resource-constrained mobile device.
+---
+
+## Pipeline Flowchart
 
 ```mermaid
-graph TD
-    subgraph Data & Training Pipeline (Offline)
-        A[Unity Perception Toolkit] --> B(Synthetic Dataset Generation);
-        B -- Domain Randomization --> C{10,000+ Labeled Images};
-        C --> D[YOLOv10n Model Training];
-        D -- Transfer Learning & Fine-Tuning --> E[Optimized ONNX Model];
-    end
-
-    subgraph Inference Pipeline (On-Device @ 45 FPS)
-        F[Live Passthrough Camera] --> G{Unity AI Inference Engine};
-        E --> G;
-        G --> H[2D Object Detections (Bounding Boxes)];
-        I[Depth Sensor] --> J{3D Pose Estimation};
-        H --> J;
-        J --> K[6DoF Object Poses];
-    end
-
-    subgraph Robot Controller
-        L(NetworkTables Server) --> M[Navigation & Control Logic];
-    end
-
-    K -- Protobuf over Wi-Fi --> L;
+flowchart TD
+    A["Unity Perception Logs (RGB + 6-DoF JSON + Prompt)"] --> B["unity_converter.py (LeRobot Action Chunks = 16)"]
+    B --> C["splitter.py (Strict 90/10 episode_id Split, Zero Leakage)"]
+    C --> D{"Training Environment"}
+    D -- "Colab T4 GPU (fp16)" --> E["SmolVLA (lerobot/smolvla_base) + PEFT LoRA (r=16, alpha=32)"]
+    D -- "Local CPU (--dry-run)" --> F["LightweightVLAPolicy + LoRALinear Fallback"]
+    E --> G["export_onnx.py (ONNX Opset 17 + ORT Parity Check)"]
+    F --> G
+    G --> H["Candidate 6-DoF + Gripper Chunks (16 x 7)"]
+    H --> I["RolloutFilter (Jerk, Table/Workspace Bounds, Grasp Stability)"]
+    I -- "Valid / Smoothed Trajectory" --> J["ArmCommand Protobuf Serialization"]
+    I -- "Unsafe Rejection" --> K["smooth_and_clamp() Recovery / is_valid Flag"]
+    K --> J
+    J --> L["DeterministicUDPStreamer (30 FPS / 33.33 ms, P50/P95 Jitter)"]
+    L --> M["ESP32 Robot Arm Controller (or --loopback Receiver)"]
 ```
 
-1.  **Synthetic Data Generation:** A key innovation of this project is the creation of a large-scale, high-quality dataset using the **Unity Perception Package**. By applying techniques like **domain randomization** (varying lighting, textures, and camera angles), we generated over 10,000 synthetic images with perfect, pixel-accurate ground-truth labels for 31 object classes. This approach eliminates the need for manual data labeling and produces a robust dataset for training.
+---
 
-2.  **Model Training and Optimization:** We employed **transfer learning** to fine-tune a **YOLOv10n** model on our custom dataset. The model was trained using PyTorch and the `ultralytics` library, achieving **92.5% mAP** (mean Average Precision). The final model was converted to the **ONNX** format for cross-platform, high-performance inference.
+## Repository Layout
 
-3.  **On-Device Inference:** The optimized ONNX model is deployed directly to the Meta Quest 3S and runs on the **Unity AI Inference Engine**. This allows for real-time object detection on the live passthrough camera feed, achieving a consistent **45 FPS**.
+```text
+AutoQuest/
+├── autoquest/
+│   ├── __init__.py
+│   ├── config.py                 # Dataclasses for dataset, LoRA, rollout filter, and 30 FPS UDP config
+│   ├── data/
+│   │   ├── unity_converter.py    # Unity Perception RGB + 6-DoF JSON -> LeRobot chunks (size=16)
+│   │   └── splitter.py           # Strict episode_id 90/10 splitter with zero-overlap assertion
+│   ├── policy/
+│   │   ├── smolvla_lora.py       # SmolVLA (lerobot/smolvla_base) + PEFT LoRA + CPU fallback policy
+│   │   └── rollout_filter.py     # Scores jerk smoothness, table/workspace bounds, grasp stability
+│   └── control/
+│       ├── arm_command.proto     # Protobuf schema for 6-DoF + gripper + validity commands
+│       ├── arm_command_pb2.py    # Pure-Python descriptor-backed Protobuf module (no protoc CLI needed)
+│       └── udp_streamer.py       # 30 FPS UDP streamer with P50/P95 jitter telemetry & loopback receiver
+├── docs/
+│   └── images/
+│       └── unity_perception_preview.jpg
+├── scripts/
+│   ├── generate_mock_unity_logs.py
+│   ├── convert_unity_episodes.py
+│   ├── train_smolvla_lora.py
+│   ├── export_onnx.py
+│   ├── eval_rollout_filter.py
+│   └── run_realtime_udp.py
+├── tests/
+│   ├── conftest.py
+│   ├── test_pipeline_smoke.py
+│   ├── test_rollout_filter.py
+│   ├── test_splitter.py
+│   └── test_udp_proto.py
+├── pyproject.toml
+├── requirements.txt
+└── README.md
+```
 
-4.  **3D Pose Estimation:** For each 2D bounding box predicted by the model, we use the Quest's Depth API to retrieve a depth value. This, combined with the camera's intrinsic parameters, allows us to project the 2D detection into 3D space and calculate the object's full 6DoF pose.
+---
 
-5.  **Low-Latency Communication:** All pose data is serialized using a custom **Protobuf** schema and broadcast over the network via NetworkTables, ensuring efficient and reliable communication with the robot controller.
+## Setup
 
-## Key Machine Learning Features
+```bash
+pip install -r requirements.txt
+```
 
-*   **End-to-End ML Pipeline:** From synthetic data generation to on-device deployment, this project covers the full lifecycle of a modern deep learning product.
-*   **High-Performance Edge AI:** Demonstrates the successful deployment of a sophisticated object detection model on a resource-constrained mobile device, achieving real-time performance.
-*   **Data Engineering:** Leveraged synthetic data and domain randomization to create a high-quality, large-scale dataset for model training.
-*   **Model Optimization:** Utilized transfer learning and fine-tuning to achieve state-of-the-art accuracy with a lightweight model (YOLOv10n).
+For local CPU verification without downloading `lerobot` weights, `torch`, `onnx`, `onnxruntime`, `protobuf`, `numpy`, `opencv-python`, and `pytest` are sufficient (`train_smolvla_lora.py --dry-run` automatically uses the lightweight fallback policy).
 
-## Technology Stack
+---
 
-*   **Hardware:** Meta Quest 3S, Raspberry Pi 3B
-*   **Core Engine:** Unity 6
-*   **Primary Languages:** Python, C#
-*   **Key ML Frameworks & Libraries:**
-    *   **PyTorch:** For model training and experimentation.
-    *   **Ultralytics:** YOLO model training and validation.
-    *   **Unity AI Inference Engine:** For on-device ONNX model execution.
-    *   **Unity Perception Package:** For synthetic data generation.
-*   **Data Formats:** ONNX, Protocol Buffers
+## End-to-End Local CPU Workflow
 
-## Project Structure
+1. **Generate mock Unity Perception episodes** (randomized object spawns, lighting, and prompts):
+   ```bash
+   python scripts/generate_mock_unity_logs.py --out-dir data/raw_unity_logs --episodes 20 --frames 24
+   ```
 
-*   **/AI_Model:** Contains all ML-related assets, including training scripts, notebooks, and dataset samples.
-*   **/UnityProject:** Contains the main Unity application, responsible for running the inference engine and the on-device perception pipeline.
-*   **/RobotController:** Holds the Python server code for receiving the model's output and controlling the robot.
-*   **/docs:** Project architecture and design documentation.
+2. **Convert to LeRobot format & create leak-free 90/10 episode splits**:
+   ```bash
+   python scripts/convert_unity_episodes.py --raw-dir data/raw_unity_logs --out-dir data/processed
+   ```
 
-This project serves as a powerful demonstration of how modern deep learning techniques can be applied to solve real-world robotics and perception challenges on edge devices.
+3. **Run local CPU training dry-run** (uses `LightweightVLAPolicy` with rank-16 LoRA adapters):
+   ```bash
+   python scripts/train_smolvla_lora.py --data-dir data/processed --out-dir checkpoints/smolvla_lora --dry-run
+   ```
+
+4. **Export to ONNX and verify numerical parity against PyTorch**:
+   ```bash
+   python scripts/export_onnx.py --checkpoint checkpoints/smolvla_lora/policy.pt --onnx-out checkpoints/smolvla_lora/policy.onnx
+   ```
+
+5. **Evaluate rollout filtering on held-out unseen scenes**:
+   ```bash
+   python scripts/eval_rollout_filter.py --checkpoint checkpoints/smolvla_lora/policy.pt --data-dir data/processed --num-scenes 16
+   ```
+
+6. **Run real-time ONNX + RolloutFilter + 30 FPS UDP loopback streaming**:
+   ```bash
+   python scripts/run_realtime_udp.py --loopback --frames 60
+   ```
+
+---
+
+## Single-GPU Colab T4 Training (`fp16` LoRA)
+
+When `lerobot`, `peft`, and a CUDA GPU (e.g. Google Colab T4) are available, omit `--dry-run` to load `lerobot/smolvla_base` wrapped with PEFT LoRA (`r=16`, `lora_alpha=32`, targeting `q_proj, k_proj, v_proj, o_proj`) using `torch.amp.autocast('cuda', dtype=torch.float16)`:
+
+```bash
+python scripts/train_smolvla_lora.py --data-dir data/processed --out-dir checkpoints/smolvla_lora --epochs 3 --batch-size 8
+```
+
+---
+
+## UDP / Protobuf Protocol
+
+Packets are serialized using `autoquest/control/arm_command.proto` (`autoquest.control.ArmCommand`) and transmitted over UDP at `30.0 FPS` (`33.33 ms` target period):
+
+| Field | Protobuf Type | Number | Description |
+|---|---|---|---|
+| `seq_id` | `uint64` | 1 | Monotonic packet sequence number |
+| `timestamp_ms` | `uint64` | 2 | Sender wall-clock timestamp (ms) |
+| `x`, `y`, `z` | `float` | 3–5 | Target end-effector position (meters) |
+| `roll`, `pitch`, `yaw` | `float` | 6–8 | Target end-effector orientation (radians) |
+| `gripper` | `float` | 9 | Normalized gripper closure `[0.0, 1.0]` |
+| `is_valid` | `bool` | 10 | `false` if rollout filter flagged trajectory unsafe |
+
+`arm_command_pb2.py` constructs the exact proto3 descriptor via `google.protobuf.descriptor_pb2`, so it works out of the box without requiring the `protoc` CLI binary. If `protoc` is installed, regenerating from `.proto` produces wire-identical messages.
+
+---
+
+## Testing
+
+```bash
+pytest tests/ -v
+```
