@@ -70,3 +70,5 @@ graph TD
 *   **/docs:** Project architecture and design documentation.
 
 This project serves as a powerful demonstration of how modern deep learning techniques can be applied to solve real-world robotics and perception challenges on edge devices.
+## Deployment & Environment Setup
+- Added Unity Perception, Sentis, and Meta XR package manifests (Packages/manifest.json) and Python dependencies (equirements.txt).
