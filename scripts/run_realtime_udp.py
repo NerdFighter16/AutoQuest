@@ -90,7 +90,7 @@ def run_realtime_stream(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run ONNX inference + RolloutFilter + 30 FPS UDP stream.")
     parser.add_argument("--onnx", default="checkpoints/smolvla_lora/policy.onnx", help="ONNX model path")
-    parser.add_argument("--target-ip", "--host", dest="target_ip", default="127.0.0.1", help="Target ESP32/Unity IP")
+    parser.add_argument("--host", default="127.0.0.1", help="Target ESP32/loopback IP")
     parser.add_argument("--port", type=int, default=9000, help="UDP destination port")
     parser.add_argument("--frames", type=int, default=60, help="Number of frames to stream")
     parser.add_argument("--fps", type=float, default=30.0, help="Target stream rate (FPS)")
@@ -100,7 +100,7 @@ def main() -> None:
 
     stats, received = run_realtime_stream(
         onnx_path=args.onnx,
-        host=args.target_ip,
+        host=args.host,
         port=args.port,
         frames=args.frames,
         target_fps=args.fps,
